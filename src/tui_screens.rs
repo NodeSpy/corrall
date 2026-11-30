@@ -81,10 +81,23 @@ pub struct LogView {
 
 // ── login ─────────────────────────────────────────────────────
 
+/// The account a login is meant to renew.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renewing {
+    pub id: String,
+    pub name: String,
+}
+
 pub struct Login {
+    /// Which login this is: what an earlier one still has to say is dropped.
+    pub seq: u64,
     /// The account being logged in again, or `None` for a new one.
-    pub again: Option<String>,
-    /// The page to open, once the listener is up.
+    pub again: Option<Renewing>,
+    /// Whether the sign-in ends on a page showing a code to paste here (a
+    /// browser on another machine), rather than coming back to a listener on
+    /// this one.
+    pub by_code: bool,
+    /// The page to open, once the login is ready.
     pub url: Option<String>,
     /// Whether a browser was started on it from here.
     pub opened: bool,
@@ -452,37 +465,56 @@ pub fn draw_log(f: &mut Frame, area: Rect, lines: &[(String, Style)], view: &Log
 
 pub fn draw_login(f: &mut Frame, area: Rect, l: &Login) {
     let title = match &l.again {
-        Some(name) => format!("log in again: {}", safe_text(name, 60)),
+        Some(a) => format!("log in again: {}", safe_text(&a.name, 60)),
         None => "add an account".to_string(),
     };
-    let inner = pane(f, area, &title);
+    // No side borders, and the address starts in the first column and fills
+    // whole rows: selecting those rows with the mouse then picks up the
+    // address and nothing else, where the terminal's clipboard is not ours
+    // to write.
+    let block = Block::default().borders(Borders::TOP | Borders::BOTTOM).title(format!(" {title} "));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
     let mut lines = vec![Line::default()];
-    match &l.url {
-        None => lines.push(Line::from(" starting…").style(dim())),
-        Some(url) => {
-            lines.push(Line::from(if l.opened {
-                " A browser has been opened on Claude's sign-in page. If none appeared, open this:"
-            } else {
-                " Open this in a browser:"
-            }));
-            lines.push(Line::default());
-            lines.push(Line::from(format!(" {url}")).style(Style::default().fg(Color::Cyan)));
-            lines.push(Line::default());
-            lines.push(Line::from(" Sign in with the account to add. The browser comes back here by itself and this screen closes."));
-            lines.push(Line::from(
-                " Browser on another machine? It ends on a page that will not load: paste that page's address (or the code) here and press Enter.",
-            ));
-            lines.push(Line::default());
-            lines.push(Line::from(format!(" > {}▏", safe_text(&l.input.text, 400))));
+    if let Some(url) = &l.url {
+        lines.push(Line::from(match (l.by_code, l.opened) {
+            (true, _) => " Open this in a browser, on any machine. Enter copies it to your clipboard.",
+            (false, true) => " A browser has been opened on Claude's sign-in page. If none appeared, open this (Enter copies it):",
+            (false, false) => " Open this in a browser on this machine (Enter copies it):",
+        }));
+        lines.push(Line::default());
+        let address: Vec<char> = url.chars().collect();
+        for row in address.chunks(inner.width.max(1) as usize) {
+            lines.push(Line::from(row.iter().collect::<String>()).style(Style::default().fg(Color::Cyan)));
         }
+        lines.push(Line::default());
+        let who = match &l.again {
+            Some(a) => format!("Sign in as {}", safe_text(&a.name, 60)),
+            None => "Sign in with the account to add".to_string(),
+        };
+        if l.by_code {
+            lines.push(Line::from(format!(" {who}. The page then shows a code: paste it here and press Enter.")));
+            lines.push(Line::from(" Browser on this machine? Tab has it come straight back here instead.").style(dim()));
+        } else {
+            lines.push(Line::from(format!(" {who}. The browser comes back here by itself and this screen closes.")));
+            lines.push(Line::from(" Browser on another machine? Tab: the sign-in then ends on a code to paste here.").style(dim()));
+        }
+        lines.push(Line::default());
+        lines.push(Line::from(format!(" > {}▏", safe_text(&l.input.text, 400))));
     }
     lines.push(Line::default());
     let style = if l.failed { Style::default().fg(Color::Red) } else { dim() };
     lines.push(Line::from(format!(" {}", safe_text(&l.note, 300))).style(style));
-    if l.again.is_none() {
-        lines.push(Line::default());
-        lines.push(Line::from(" A new account joins the default pool; `corrall pool set <pool> --account <name>` moves it.").style(dim()));
-    }
+    lines.push(Line::default());
+    lines.push(
+        Line::from(match &l.again {
+            // Several accounts share one browser: the one it is signed in
+            // as may not be the one meant.
+            Some(_) => " Whichever account the browser signs in as is the one whose login is saved.",
+            None => " A new account joins the default pool; `corrall pool set <pool> --account <name>` moves it.",
+        })
+        .style(dim()),
+    );
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
@@ -536,6 +568,20 @@ pub fn draw_confirm(f: &mut Frame, area: Rect, c: &Confirm) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), rect);
 }
 
+/// What the server tells a command line to run for a login that is dead.
+const RUN_LOGIN: &str = "run: corrall login";
+
+/// Whether what blocks an account is a login only a new sign-in brings back.
+pub fn wants_login(blocked: &str) -> bool {
+    blocked.contains(RUN_LOGIN)
+}
+
+/// The server's words with the command to run turned into the key that does
+/// the same from here.
+fn with_login_key(s: String) -> String {
+    s.replace(RUN_LOGIN, "press L to log in again")
+}
+
 /// Everything the status document says about one account, a line per fact.
 /// `pool` is the pool it is in.
 pub fn account_facts(a: &Value, pool: &str, now: i64) -> Vec<Line<'static>> {
@@ -551,7 +597,7 @@ pub fn account_facts(a: &Value, pool: &str, now: i64) -> Vec<Line<'static>> {
     let disabled = a.get("disabled").and_then(Value::as_bool).unwrap_or(false);
     let state = match (disabled, text("blocked")) {
         (true, _) => Line::from("disabled").style(Style::default().fg(Color::Yellow)),
-        (false, Some(why)) => Line::from(why).style(Style::default().fg(Color::Yellow)),
+        (false, Some(why)) => Line::from(with_login_key(why)).style(Style::default().fg(Color::Yellow)),
         (false, None) if a.get("current").and_then(Value::as_bool).unwrap_or(false) => Line::from("ready, current").style(Style::default().fg(Color::Green)),
         (false, None) => Line::from("ready"),
     };
@@ -612,7 +658,7 @@ pub fn account_facts(a: &Value, pool: &str, now: i64) -> Vec<Line<'static>> {
         );
     }
     if let Some(e) = text("error") {
-        fact("last error", Line::from(e).style(Style::default().fg(Color::Red)));
+        fact("last error", Line::from(with_login_key(e)).style(Style::default().fg(Color::Red)));
     }
     out
 }
@@ -764,5 +810,12 @@ mod tests {
         let blocked = text(&account_facts(&json!({ "disabled": false, "blocked": "5h quota at 100%", "error": "token rejected" }), "default", now));
         assert!(blocked.contains("state                 5h quota at 100%") && blocked.contains("last error            token rejected"), "{blocked}");
         assert!(text(&account_facts(&json!({ "disabled": true, "blocked": "disabled" }), "default", now)).contains("state                 disabled"));
+
+        // A dead login: the server names the command, this screen the key.
+        let dead = "refresh token rejected; run: corrall login";
+        let facts = text(&account_facts(&json!({ "blocked": format!("error: {dead}"), "error": dead }), "default", now));
+        assert!(facts.contains("state                 error: refresh token rejected; press L to log in again"), "{facts}");
+        assert!(facts.contains("last error            refresh token rejected; press L to log in again") && !facts.contains("corrall login"), "{facts}");
+        assert!(wants_login(&format!("error: {dead}")) && !wants_login("quota: 5h at 100%"));
     }
 }

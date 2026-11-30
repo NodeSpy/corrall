@@ -45,7 +45,7 @@ cargo install --git https://github.com/NodeSpy/corrall --locked
 Then:
 
 ```bash
-corrall login       # browser OAuth, once per account
+corrall login       # browser OAuth, once per account (or press `a` in the TUI)
 corrall server      # start the proxy; shows the TUI on a terminal
 corrall run         # in another terminal: Claude Code through the proxy
 corrall attach      # the same TUI for a server already running (e.g. the service)
@@ -144,9 +144,10 @@ rather than create an empty config beside your accounts.
   of the sessions being served (which session, on which account and model,
   busy or idle, requests, tokens and cache hit rate), and the activity log
   with what each request cost. From it: switch to an account, disable it, move
-  its priority, probe its quota, open it in detail, add an account by signing
-  in, import a Claude Code login, remove one, scroll the whole log, and change
-  the settings. `corrall attach` shows the same dashboard for a server that is
+  its priority, probe its quota, open it in detail, log in to a new account or
+  log an existing one in again (in a browser here, or by pasting a code from a
+  browser elsewhere), import a Claude Code login, remove one, scroll the whole
+  log, and change the settings. `corrall attach` shows the same dashboard for a server that is
   already running, and bare `corrall` attaches when there is one.
 - A GNOME Shell panel indicator with the fleet's 5h utilization, the accounts'
   windows and the sessions with a request open (`corrall gnome install`, see

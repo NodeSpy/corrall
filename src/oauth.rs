@@ -353,8 +353,11 @@ pub async fn login_browser(open_browser: bool) -> Result<Tokens> {
 /// is printed and nothing reads stdin. The caller shows [`BrowserLogin::url`],
 /// then finishes with whichever comes first, the browser coming back to the
 /// loopback listener ([`BrowserLogin::redirect`]) or the user pasting the
-/// address their browser ended up at, which is how it goes when the browser
-/// is on another machine.
+/// address their browser ended up at.
+///
+/// [`start_code_login`] makes one with no listener at all, for a browser on
+/// another machine: the sign-in ends on Anthropic's own page, which shows a
+/// code to paste.
 pub struct BrowserLogin {
     pub url: String,
     redirect_uri: String,
@@ -370,7 +373,27 @@ pub async fn start_browser_login() -> Result<BrowserLogin> {
     Ok(BrowserLogin { url: authorize_url(&p, &redirect_uri), redirect_uri, verifier: p.verifier, state: p.state, listener: Some(listener) })
 }
 
+/// The same login for a browser that cannot reach this machine: nothing
+/// listens, and the sign-in page ends by showing a code for the user to
+/// paste into [`BrowserLogin::finish`]. No I/O.
+pub fn start_code_login() -> BrowserLogin {
+    let p = pkce();
+    BrowserLogin {
+        url: authorize_url(&p, MANUAL_REDIRECT_URI),
+        redirect_uri: MANUAL_REDIRECT_URI.to_string(),
+        verifier: p.verifier,
+        state: p.state,
+        listener: None,
+    }
+}
+
 impl BrowserLogin {
+    /// Whether a listener here is waiting for the browser, so that
+    /// [`Self::redirect`] is worth waiting on.
+    pub fn listens(&self) -> bool {
+        self.listener.is_some()
+    }
+
     /// The browser coming back to the loopback listener, as a future that
     /// owns the listener and resolves to the authorization code. Take it once.
     pub fn redirect(&mut self) -> impl std::future::Future<Output = Result<String>> + Send + 'static {
@@ -556,6 +579,23 @@ mod tests {
         // request leaves; that needs no network to see.
         let err = login.finish("http://localhost:1/callback?code=x&state=someone-elses").await.unwrap_err();
         assert!(err.to_string().contains("state mismatch"), "{err}");
+    }
+
+    /// The dashboard's login for a browser elsewhere: no listener, and the
+    /// sign-in page is sent to the page that shows a code.
+    #[tokio::test]
+    async fn a_code_login_listens_for_nothing_and_ends_on_the_code_page() {
+        let mut login = start_code_login();
+        let query: std::collections::HashMap<String, String> = url::Url::parse(&login.url).unwrap().query_pairs().into_owned().collect();
+        assert_eq!(query["redirect_uri"], MANUAL_REDIRECT_URI);
+        assert_eq!(query["code_challenge_method"], "S256");
+        assert!(!login.listens());
+        assert!(login.redirect().await.is_err(), "there is no browser to wait for");
+        // The page shows `code#state`; another login's state is refused
+        // before any request leaves.
+        let err = login.finish("the-code#someone-elses").await.unwrap_err();
+        assert!(err.to_string().contains("state mismatch"), "{err}");
+        assert!(start_browser_login().await.unwrap().listens());
     }
 
     #[test]
