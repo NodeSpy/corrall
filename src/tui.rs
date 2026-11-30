@@ -29,7 +29,7 @@ use crate::proxy::server::{AccountChange, Activity, Ctx};
 use crate::security::safe_text;
 use crate::session_table::SessionCol;
 use crate::status::{countdown, format_duration, gradient, ts as parse_ts};
-use crate::tui_screens::{self as screens, Action, Confirm, Import, Input, Kind, LogView, Login, Screen, Setting, Settings};
+use crate::tui_screens::{self as screens, Action, Confirm, Import, Input, Kind, LogView, Login, Renewing, Screen, Setting, Settings};
 
 /// How loudly a log line is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,13 +352,14 @@ impl Backend {
 enum Done {
     /// A line for the footer.
     Say(String),
-    /// What the login or import screen was waiting for has ended.
+    /// What the login or import screen was waiting for has ended. A login
+    /// that failed stays open and says so in a [`Done::LoginNote`].
     Finished { ok: bool, message: String },
-    /// The login's sign-in page is ready to be shown; `opened` is whether a
-    /// browser was started on it.
-    LoginUrl { url: String, opened: bool },
-    /// Where the login stands, or what was wrong with what was pasted.
-    LoginNote { text: String, failed: bool },
+    /// The sign-in page of login `seq` is ready to be shown; `opened` is
+    /// whether a browser was started on it.
+    LoginUrl { seq: u64, url: String, opened: bool },
+    /// Where login `seq` stands, or what was wrong with what was pasted.
+    LoginNote { seq: u64, text: String, failed: bool },
 }
 
 /// Lines the log keeps, newest first.
@@ -383,6 +384,11 @@ pub struct Tui {
     /// it was down, which nothing has logged yet.
     missed: bool,
     activity_file: Option<std::fs::File>,
+    /// The number of the last login started from here.
+    login_seq: u64,
+    /// Whether this dashboard is drawn on a real terminal, which is then
+    /// where a copy goes; not so when it is driven key by key in a test.
+    owns_terminal: bool,
     done_tx: tokio::sync::mpsc::UnboundedSender<Done>,
     done_rx: tokio::sync::mpsc::UnboundedReceiver<Done>,
 }
@@ -420,6 +426,8 @@ impl Tui {
             past: None,
             missed: false,
             activity_file,
+            login_seq: 0,
+            owns_terminal: false,
             done_tx,
             done_rx,
         }
@@ -520,6 +528,7 @@ impl Tui {
 
     pub async fn run(mut self, mut shutdown_tx: tokio::sync::watch::Sender<bool>) -> Result<()> {
         let mut terminal = ratatui::init();
+        self.owns_terminal = true;
         // A paste then arrives whole, instead of as keys with an Enter in it.
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
         let res = self.event_loop(&mut terminal, &mut shutdown_tx).await;
@@ -603,14 +612,15 @@ impl Tui {
                     s.service = crate::service::state();
                 }
             }
-            Done::LoginUrl { url, opened } => {
-                if let Screen::Login(l) = &mut self.screen {
+            // A login that Tab or Esc ended may still have had this to say.
+            Done::LoginUrl { seq, url, opened } => {
+                if let Some(l) = self.login_shown(seq) {
                     (l.url, l.opened) = (Some(url), opened);
-                    l.note = "waiting for the browser to come back…".into();
+                    l.note = if l.by_code { "waiting for the code…" } else { "waiting for the browser to come back…" }.into();
                 }
             }
-            Done::LoginNote { text, failed } => {
-                if let Screen::Login(l) = &mut self.screen {
+            Done::LoginNote { seq, text, failed } => {
+                if let Some(l) = self.login_shown(seq) {
                     (l.note, l.failed) = (text, failed);
                 }
             }
@@ -621,10 +631,17 @@ impl Tui {
                 }
             }
             Done::Finished { ok: false, message } => match &mut self.screen {
-                Screen::Login(l) => (l.note, l.failed) = (message, true),
                 Screen::Import(i) => (i.busy, i.failed) = (false, Some(message)),
                 _ => self.message = Some(message),
             },
+        }
+    }
+
+    /// The login screen, when it is showing login `seq`.
+    fn login_shown(&mut self, seq: u64) -> Option<&mut Login> {
+        match &mut self.screen {
+            Screen::Login(l) if l.seq == seq => Some(l),
+            _ => None,
         }
     }
 
@@ -649,7 +666,7 @@ impl Tui {
             Screen::Detail => Some(self.key_detail(code, picked, flat.len()).await),
             Screen::Log(view) => Some(self.key_log(code, view)),
             Screen::Settings(s) => Some(self.key_settings(code, s).await),
-            Screen::Login(l) => Some(Self::key_login(code, l)),
+            Screen::Login(l) => Some(self.key_login(code, l)),
             Screen::Import(i) => Some(self.key_import(code, i)),
         };
         match next {
@@ -731,7 +748,8 @@ impl Tui {
                 Screen::Dashboard
             }
             KeyCode::Char('g') if self.may_configure() => Screen::Settings(Box::new(Settings::open())),
-            KeyCode::Char('a') if self.may_configure() => self.start_login(None),
+            KeyCode::Char('a') if self.may_configure() => self.start_login(None, !desktop_session()),
+            KeyCode::Char('L') => picked.and_then(|(_, a)| self.login_again(a)).unwrap_or(Screen::Dashboard),
             KeyCode::Char('i') if self.may_configure() => {
                 let files = dirs::home_dir().map(|h| screens::credential_files(&h)).unwrap_or_default();
                 // Every file listed is one a Claude Code keeps refreshing, so
@@ -760,13 +778,25 @@ impl Tui {
                     then: Action::RemoveAccount { pool: pool.to_string(), id: text("id") },
                 });
             }
-            KeyCode::Char('L') if a.get("type").and_then(Value::as_str) != Some("oauth") => {
-                self.message = Some("an API-key account has no login; `corrall login --api` replaces its key".into());
-            }
-            KeyCode::Char('L') if self.may_configure() => return self.start_login(Some(text("name"))),
+            KeyCode::Char('L') => return self.login_again(a).unwrap_or(Screen::Detail),
             _ => {}
         }
         Screen::Detail
+    }
+
+    /// `L` on an account: the login screen for it, or `None` and a line
+    /// saying why this account is not logged in from here.
+    fn login_again(&mut self, a: &Value) -> Option<Screen> {
+        let text = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or_default();
+        if text("type") != "oauth" {
+            self.message = Some("an API-key account has no login; `corrall login --api` replaces its key".into());
+        } else if text("provider") == "codex" {
+            // The screen signs in to Claude: it would add a Claude account.
+            self.message = Some("a Codex login is renewed with `corrall login --codex`".into());
+        } else if self.may_configure() {
+            return Some(self.start_login(Some(Renewing { id: text("id").to_string(), name: text("name").to_string() }), !desktop_session()));
+        }
+        None
     }
 
     fn key_log(&mut self, code: KeyCode, mut view: LogView) -> Screen {
@@ -887,16 +917,33 @@ impl Tui {
         Confirm { question, detail, then }
     }
 
-    fn key_login(code: KeyCode, mut l: Login) -> Screen {
+    fn key_login(&mut self, code: KeyCode, mut l: Login) -> Screen {
         match code {
             KeyCode::Esc => {
                 // Ends the listener and forgets the half-made login.
                 l.task.abort();
                 return Screen::Dashboard;
             }
+            // The other way of coming back is another sign-in address, so
+            // another login: the one half made is dropped.
+            KeyCode::Tab => {
+                l.task.abort();
+                return self.start_login(l.again, !l.by_code);
+            }
             KeyCode::Enter if !l.input.text.trim().is_empty() => {
-                let _ = l.pasted.send(std::mem::take(&mut l.input.text));
-                (l.note, l.failed) = ("exchanging the code…".into(), false);
+                (l.note, l.failed) = match l.pasted.send(std::mem::take(&mut l.input.text)) {
+                    Ok(()) => ("exchanging the code…".into(), false),
+                    // The task holding the login has ended, on an error it
+                    // could not get past.
+                    Err(_) => ("this sign-in is over; Tab starts another, Esc leaves".into(), true),
+                };
+            }
+            KeyCode::Enter => {
+                if let Some(url) = l.url.as_deref().filter(|_| self.owns_terminal) {
+                    // The terminal takes it or ignores it, and does not say which.
+                    let sent = std::io::stdout().write_all(osc52(url).as_bytes()).and_then(|()| std::io::stdout().flush());
+                    self.message = sent.is_ok().then(|| "address sent to your clipboard; if it did not arrive, select it above with the mouse".to_string());
+                }
             }
             KeyCode::Backspace => l.input.backspace(),
             KeyCode::Char(c) => l.input.push(c),
@@ -933,29 +980,38 @@ impl Tui {
         Screen::Import(i)
     }
 
-    /// Open the login screen and start a browser login behind it. `again` is
-    /// the account being logged in again, for the screen's title: whichever
-    /// account the browser signs in as is the one that is saved.
-    fn start_login(&mut self, again: Option<String>) -> Screen {
+    /// Open the login screen and start a login behind it. `again` is the
+    /// account meant to be logged in again: whichever account the browser
+    /// signs in as is the one that is saved, and the screen says so when
+    /// that turns out to be another. `by_code` is for a browser on another
+    /// machine: the sign-in ends on a page showing a code to paste here,
+    /// where otherwise the browser comes back to a listener on this machine.
+    fn start_login(&mut self, again: Option<Renewing>, by_code: bool) -> Screen {
+        self.login_seq += 1;
+        let seq = self.login_seq;
         let (pasted, mut pastes) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let (backend, tx) = (self.backend.clone(), self.done_tx.clone());
+        let (backend, tx, meant) = (self.backend.clone(), self.done_tx.clone(), again.clone());
+        // Only on a real terminal with a desktop behind it: over SSH the
+        // same call can start a text browser on the terminal this dashboard
+        // is drawn in.
+        let open = self.owns_terminal && !by_code && desktop_session();
         let task = tokio::spawn(async move {
             let say = |text: String, failed: bool| {
-                let _ = tx.send(Done::LoginNote { text, failed });
+                let _ = tx.send(Done::LoginNote { seq, text, failed });
             };
-            let mut login = match crate::oauth::start_browser_login().await {
-                Ok(l) => l,
-                Err(e) => return say(format!("could not start a login: {e:#}"), true),
+            let mut login = match by_code {
+                true => crate::oauth::start_code_login(),
+                false => match crate::oauth::start_browser_login().await {
+                    Ok(l) => l,
+                    Err(e) => return say(format!("could not start a login: {e:#}"), true),
+                },
             };
-            // Only where there is a desktop to open it on: over SSH the same
-            // call can start a text browser on the terminal this dashboard
-            // is drawn in.
             let url = login.url.clone();
-            let opened = desktop_session() && tokio::task::spawn_blocking(move || webbrowser::open(&url).is_ok()).await.unwrap_or(false);
-            let _ = tx.send(Done::LoginUrl { url: login.url.clone(), opened });
+            let opened = open && tokio::task::spawn_blocking(move || webbrowser::open(&url).is_ok()).await.unwrap_or(false);
+            let _ = tx.send(Done::LoginUrl { seq, url: login.url.clone(), opened });
             // Whichever comes first: the browser's redirect, or a paste.
+            let mut listening = login.listens();
             let mut redirect = std::pin::pin!(login.redirect());
-            let mut listening = true;
             let tokens = loop {
                 let came_back = tokio::select! {
                     code = &mut redirect, if listening => {
@@ -971,20 +1027,27 @@ impl Tui {
                 };
                 match exchanged {
                     Ok(tokens) => break tokens,
-                    Err(e) => say(format!("{} (paste the address again, or Esc to give up)", safe_text(&format!("{e:#}"), 200)), true),
+                    Err(e) => say(format!("{} (paste it again, or Esc to give up)", safe_text(&format!("{e:#}"), 200)), true),
                 }
             };
             say("signed in; saving the account…".into(), false);
-            let done = match crate::cli::save_login(&tokens, None, None).await {
-                Ok((_, lines)) => {
+            match crate::cli::save_login(&tokens, None, None).await {
+                Ok((cfg, lines)) => {
                     let _ = backend.reload().await;
-                    Done::Finished { ok: true, message: lines.last().cloned().unwrap_or_default() }
+                    let saved = lines.last().cloned().unwrap_or_default();
+                    // A browser that holds several accounts may have signed
+                    // in as another than the one meant.
+                    let missed = meant.filter(|m| !holds_login(&cfg, &m.id, &tokens));
+                    let message = match missed {
+                        Some(m) => format!("That was another account: {}'s login is as it was. {saved}", safe_text(&m.name, 60)),
+                        None => saved,
+                    };
+                    let _ = tx.send(Done::Finished { ok: true, message });
                 }
-                Err(e) => Done::Finished { ok: false, message: format!("could not save the login: {}", safe_text(&format!("{e:#}"), 200)) },
-            };
-            let _ = tx.send(done);
+                Err(e) => say(format!("could not save the login: {}", safe_text(&format!("{e:#}"), 200)), true),
+            }
         });
-        Screen::Login(Login { again, url: None, opened: false, input: Input::default(), note: "starting…".into(), failed: false, pasted, task })
+        Screen::Login(Login { seq, again, by_code, url: None, opened: false, input: Input::default(), note: "starting…".into(), failed: false, pasted, task })
     }
 
     /// Do what a question was answered `y` to.
@@ -1046,13 +1109,14 @@ impl Tui {
         // The most-wanted keys first: a narrow terminal cuts the line short.
         let keys = match &self.screen {
             Screen::Dashboard => {
-                "↑↓ account  Enter detail  a add  i import  l log  t all requests  g settings  q quit  s switch  d disable  +/- priority  p probe  R reload"
+                "↑↓ account  Enter detail  a log in  L log in again  i import  l log  t all requests  g settings  q quit  s switch  d disable  +/- priority  p probe  R reload"
             }
             Screen::Detail => "Esc back  ↑↓ other accounts  s switch  d disable/enable  +/- priority  p probe  L log in again  x remove",
             Screen::Log(_) => "Esc back  ↓↑ older/newer  PgDn/PgUp a page  Home newest  End oldest  w warnings only",
             Screen::Settings(s) if s.editing.is_some() => "Enter save  Esc cancel",
             Screen::Settings(_) => "Esc back  ↑↓ row  Enter change, edit or run",
-            Screen::Login(_) => "Esc cancel  Enter submit what you pasted",
+            Screen::Login(l) if l.by_code => "Esc cancel  Enter copy the address, or submit what you pasted  Tab the browser is on this machine",
+            Screen::Login(_) => "Esc cancel  Enter copy the address, or submit what you pasted  Tab the browser is on another machine",
             Screen::Import(_) => "Esc back  ↑↓ choose  Tab link or copy  Enter import",
         };
         let keys = match &self.screen {
@@ -1166,6 +1230,8 @@ impl Tui {
             let login = crate::status::login_expiry(a, now);
             let status = if a.get("disabled").and_then(Value::as_bool).unwrap_or(false) {
                 "disabled".into()
+            } else if blocked.is_some_and(screens::wants_login) {
+                "needs login: press L".into()
             } else if let Some(b) = blocked {
                 safe_text(b, 30)
             } else if let Some(left) = login.filter(|l| *l > 0) {
@@ -1224,7 +1290,12 @@ impl Tui {
         let table = Table::new(rows, widths)
             .header(Row::new(head).style(Style::default().fg(Color::Yellow)))
             .block(Block::default().borders(Borders::ALL).title(" accounts "));
-        f.render_widget(table, chunks[0]);
+        if flat.is_empty() {
+            let how = " No accounts yet. a signs in to one in a browser; i imports the login Claude Code already has on this machine.";
+            f.render_widget(Paragraph::new(how).block(Block::default().borders(Borders::ALL).title(" accounts ")), chunks[0]);
+        } else {
+            f.render_widget(table, chunks[0]);
+        }
 
         f.render_widget(sessions_table(sessions, session_rows, chunks[1], multi, now), chunks[1]);
 
@@ -1289,6 +1360,19 @@ impl AccountsShape {
             AccountsShape { name, bar: 5, quota, fable: false, probe: false }
         }
     }
+}
+
+/// Whether the account `id` is the one the login `tokens` was saved to.
+fn holds_login(cfg: &crate::config::Config, id: &str, tokens: &crate::oauth::Tokens) -> bool {
+    cfg.all_accounts().any(|(_, a)| a.id.as_deref() == Some(id) && a.access_token.as_deref() == Some(tokens.access_token.as_str()))
+}
+
+/// The escape sequence (OSC 52) that asks the terminal to put `text` on the
+/// clipboard of the machine it is drawn on, which over SSH is the user's
+/// own. A terminal that does not allow it ignores the request.
+fn osc52(text: &str) -> String {
+    use base64::Engine;
+    format!("\x1b]52;c;{}\x07", base64::engine::general_purpose::STANDARD.encode(text))
 }
 
 /// Whether there is a graphical session to open a browser in.
@@ -1766,7 +1850,9 @@ mod tests {
 
         let (pasted, _rx) = tokio::sync::mpsc::unbounded_channel();
         let login = Login {
+            seq: 0,
             again: None,
+            by_code: false,
             url: Some("https://claude.example/oauth/authorize?x=1".into()),
             opened: true,
             input: Input::with("http://localhost:1/callback?code=abc"),
@@ -1775,17 +1861,42 @@ mod tests {
             pasted,
             task: tokio::spawn(async {}),
         };
-        let screen = drawn(&tui_on(Screen::Login(login)), 130, 30, &sample_status(), &Value::Null);
+        let mut tui = tui_on(Screen::Login(login));
+        let screen = drawn(&tui, 130, 30, &sample_status(), &Value::Null);
         for want in [
             "add an account",
             "https://claude.example/oauth/authorize?x=1",
             "> http://localhost:1/callback?code=abc",
             "A browser has been opened",
+            "comes back here by itself",
+            "Tab: the sign-in then ends on a code",
             "waiting for the browser…",
             "joins the default pool",
+            "Tab the browser is on another machine",
         ] {
             assert!(screen.contains(want), "missing {want:?} in\n{screen}");
         }
+        // The address starts in the first column of its own rows and wraps
+        // at the edge, so that a mouse selection of those rows is the
+        // address and nothing else.
+        let long = format!("https://claude.example/oauth/authorize?{}", "x".repeat(200));
+        let Screen::Login(l) = &mut tui.screen else { panic!() };
+        (l.url, l.by_code, l.opened) = (Some(long.clone()), true, false);
+        l.again = Some(Renewing { id: "1".into(), name: "a@x.com".into() });
+        let screen = drawn(&tui, 130, 30, &sample_status(), &Value::Null);
+        let rows: Vec<&str> = screen.lines().collect();
+        let first = rows.iter().position(|r| r.starts_with("https://")).unwrap_or_else(|| panic!("no row starts with the address:\n{screen}"));
+        assert_eq!(format!("{}{}", rows[first], rows[first + 1].trim_end()), long, "{screen}");
+        for want in [
+            "log in again: a@x.com",
+            "on any machine",
+            "Sign in as a@x.com. The page then shows a code",
+            "Whichever account the browser signs in as",
+            "Tab the browser is on this machine",
+        ] {
+            assert!(screen.contains(want), "missing {want:?} in\n{screen}");
+        }
+        assert!(!screen.contains("joins the default pool"), "{screen}");
 
         let import = Import {
             files: vec!["~/.claude/.credentials.json".into(), "~/.claude-work/.credentials.json".into()],
@@ -1816,6 +1927,41 @@ mod tests {
         assert!(tui.confirm.is_none() && matches!(tui.screen, Screen::Detail));
     }
 
+    #[test]
+    fn a_dead_login_and_an_empty_fleet_say_which_key_to_press() {
+        let st = json!({ "version": "9.9.9", "pools": [{ "pool": "default", "accounts": [
+            { "id": "1", "name": "a@x.com", "type": "oauth", "blocked": "error: refresh token rejected; run: corrall login" },
+            { "id": "2", "name": "b@x.com", "type": "oauth", "blocked": "quota: 5h at 100%" }] }] });
+        let screen = drawn(&tui_on(Screen::Dashboard), 170, 30, &st, &Value::Null);
+        let row = |name: &str| screen.lines().find(|l| l.contains(name)).unwrap_or_else(|| panic!("no {name} in\n{screen}")).to_string();
+        assert!(row("a@x.com").contains("needs login: press L"), "{screen}");
+        assert!(row("b@x.com").contains("quota: 5h at 100%"), "{screen}");
+        assert!(screen.contains("a log in  L log in again"), "the footer has both keys:\n{screen}");
+
+        let none = json!({ "version": "9.9.9", "pools": [{ "pool": "default", "accounts": [] }] });
+        let screen = drawn(&tui_on(Screen::Dashboard), 170, 30, &none, &Value::Null);
+        assert!(screen.contains("No accounts yet. a signs in to one in a browser"), "{screen}");
+    }
+
+    /// `L` on one account, and the browser signed in as another: the login
+    /// went to that other one, which is what the dashboard then says.
+    #[test]
+    fn a_login_saved_to_another_account_is_not_the_one_meant() {
+        use crate::config::{AccountConfig, Config, DEFAULT_POOL};
+        let account = |id: &str, token: &str| AccountConfig { id: Some(id.into()), name: id.into(), access_token: Some(token.into()), ..Default::default() };
+        let mut cfg = Config::default();
+        cfg.pool_mut(DEFAULT_POOL).unwrap().accounts = vec![account("a", "old"), account("b", "new")];
+        let tokens = crate::oauth::Tokens { access_token: "new".into(), refresh_token: None, expires_at: 0, refresh_expires_at: None };
+        assert!(holds_login(&cfg, "b", &tokens));
+        assert!(!holds_login(&cfg, "a", &tokens), "a still has the login it had");
+        assert!(!holds_login(&cfg, "gone", &tokens));
+    }
+
+    #[test]
+    fn a_copy_is_an_osc_52_request_to_the_terminal() {
+        assert_eq!(osc52("https://x/y?z=1"), "\x1b]52;c;aHR0cHM6Ly94L3k/ej0x\x07");
+    }
+
     #[tokio::test]
     async fn dashboard_keys_move_the_cursor_and_open_screens() {
         let st = json!({ "version": "9.9.9", "pools": [{ "pool": "default", "accounts": [
@@ -1837,6 +1983,13 @@ mod tests {
         assert!(matches!(tui.screen, Screen::Detail) && tui.message.as_deref().is_some_and(|m| m.contains("no login")), "{:?}", tui.message);
         tui.on_key(KeyCode::Esc, KeyModifiers::NONE, &st).await;
         assert!(matches!(tui.screen, Screen::Dashboard));
+        // The same key from the table, on the account under the cursor.
+        tui.on_key(KeyCode::Char('L'), KeyModifiers::NONE, &st).await;
+        assert!(matches!(tui.screen, Screen::Dashboard) && tui.message.as_deref().is_some_and(|m| m.contains("no login")), "{:?}", tui.message);
+        // The screen signs in to Claude, which is not where a Codex login is from.
+        let codex = json!({ "pools": [{ "pool": "default", "accounts": [{ "id": "1" }, { "id": "3", "name": "c", "type": "oauth", "provider": "codex" }] }] });
+        tui.on_key(KeyCode::Char('L'), KeyModifiers::NONE, &codex).await;
+        assert!(matches!(tui.screen, Screen::Dashboard) && tui.message.as_deref().is_some_and(|m| m.contains("login --codex")), "{:?}", tui.message);
         tui.on_key(KeyCode::Char('l'), KeyModifiers::NONE, &st).await;
         assert!(matches!(tui.screen, Screen::Log(_)));
         tui.on_key(KeyCode::Char('q'), KeyModifiers::NONE, &st).await;
@@ -1844,7 +1997,8 @@ mod tests {
 
         // Attached to a server elsewhere, this machine's config is not that
         // server's: the screens that edit it stay shut and say why.
-        for c in ['g', 'a', 'i'] {
+        tui.cursor = 0;
+        for c in ['g', 'a', 'i', 'L'] {
             tui.message = None;
             assert!(!tui.on_key(KeyCode::Char(c), KeyModifiers::NONE, &st).await);
             assert!(matches!(tui.screen, Screen::Dashboard), "{c}");

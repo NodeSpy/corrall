@@ -235,7 +235,8 @@ activity log. A cursor sits on one account:
 | `d` | Disable it, or enable it again |
 | `+` `-` | Move its priority by one (the lowest number is tried first) |
 | `p` | Probe every account's quota now; in the account's own screen, probe just that one |
-| `a` | Add an account: a browser opens on Claude's sign-in page and the screen closes when it comes back. With the browser on another machine, paste the address it ends on. Signing in as an account that is already here renews its login |
+| `a` | Log in to an account, [without leaving the dashboard](#logging-in-from-the-dashboard). Signing in as an account that is already here renews its login |
+| `L` | Log in again to the account under the cursor |
 | `i` | Import a Claude Code login from `~/.claude*/.credentials.json`, linked (Claude Code keeps refreshing it) or copied |
 | `t` | List every request in the activity pane, or go back to news only |
 | `l` | The whole log, 2000 lines back: `↓` `↑` and `PgDn` `PgUp` scroll, `w` keeps only warnings, errors and failed requests |
@@ -244,6 +245,31 @@ activity log. A cursor sits on one account:
 | `q` | Quit (from another screen: back) |
 
 In an account's screen, `L` logs it in again and `x` removes it, after a `y`.
+
+#### Logging in from the dashboard
+
+`a` and `L` open the sign-in screen, which does what `corrall login` does. It
+shows the address of Claude's sign-in page; `Enter` copies it to your
+clipboard (through the terminal, so over SSH it lands on the machine you are
+sitting at), and it is laid out so that selecting its rows with the mouse
+picks up the address and nothing else. There are two ways for the sign-in to
+come back, and `Tab` switches between them:
+
+- **The browser is on this machine.** The sign-in ends on a listener the
+  dashboard opened on loopback, and the screen closes by itself. With a
+  desktop session the browser is opened for you. This is `corrall login`.
+- **The browser is on another machine.** The sign-in ends on a page that
+  shows a code: paste it into the screen and press `Enter`. This is `corrall
+  login --token`, and it is where the screen starts when this machine has no
+  desktop (an SSH session).
+
+A paste that is refused leaves the sign-in open for another try; `Esc` drops
+it. Whichever account the browser signs in as is the one that is saved, so
+after `L` the dashboard says when that was a different account from the one
+under the cursor. An account whose login is dead reads `needs login: press L`
+in the table. A new account joins the default pool; `corrall pool set` moves
+it. API keys (`corrall login --api`) and Codex subscriptions (`corrall login
+--codex`) are still added from the command line.
 
 **Settings** lists, for one pool at a time: the switch threshold, how new
 sessions are spread (`off`, by sessions, by usage), the quota probe interval,

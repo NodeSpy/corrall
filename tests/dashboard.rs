@@ -65,6 +65,21 @@ async fn keys(tui: &mut Tui, keys: &[KeyCode]) {
     }
 }
 
+/// The screen once `needle` is on it. What a login says arrives from the
+/// task holding it, and is taken up at the next key.
+async fn shows(tui: &mut Tui, needle: &str) -> String {
+    for _ in 0..200 {
+        keys(tui, &[KeyCode::Null]).await;
+        // A long address is wrapped at the edge of the screen.
+        let screen = tui.screen_text(150, 30);
+        if screen.replace('\n', "").contains(needle) {
+            return screen;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("{needle:?} never showed:\n{}", tui.screen_text(150, 30));
+}
+
 fn typed(text: &str) -> Vec<KeyCode> {
     text.chars().map(KeyCode::Char).collect()
 }
@@ -115,6 +130,51 @@ async fn the_dashboard_manages_accounts_and_settings() {
     assert!(on_disk("a@x.com").is_some());
     let screen = tui.screen_text(W, 30);
     assert!(screen.contains("removed b@x.com from pool default") && screen.contains("┌ accounts "), "back on the dashboard, saying so:\n{screen}");
+
+    // ── logging in ──
+    // Each way of coming back has its own sign-in address: a listener on
+    // this machine, or Anthropic's page that shows a code.
+    const HERE: &str = "redirect_uri=http%3A%2F%2Flocalhost%3A";
+    const BY_CODE: &str = "redirect_uri=https%3A%2F%2Fconsole.anthropic.com";
+    keys(&mut tui, &[KeyCode::Char('a')]).await;
+    let screen = shows(&mut tui, "https://claude.ai/oauth/authorize?").await;
+    assert!(screen.contains(" add an account ") && screen.contains("Sign in with the account to add"), "{screen}");
+    // Which it starts with depends on whether this machine has a desktop;
+    // Tab is the other, and Tab again is back.
+    let flat = screen.replace('\n', "");
+    let (first, other) = if flat.contains(HERE) { (HERE, BY_CODE) } else { (BY_CODE, HERE) };
+    assert!(flat.contains(first) && !flat.contains(other), "{screen}");
+    keys(&mut tui, &[KeyCode::Tab]).await;
+    shows(&mut tui, other).await;
+    if other == HERE {
+        keys(&mut tui, &[KeyCode::Tab]).await;
+    }
+    let screen = shows(&mut tui, BY_CODE).await;
+    assert!(screen.contains("The page then shows a code: paste it here and press Enter") && screen.contains("waiting for the code…"), "{screen}");
+    assert!(screen.contains("Tab the browser is on this machine"), "the footer has the way back:\n{screen}");
+
+    // What is pasted is checked before anything is sent, and a refusal
+    // leaves the sign-in open for another try.
+    keys(&mut tui, &typed("not a code!")).await;
+    assert!(tui.screen_text(W, 30).contains("> not a code!▏"));
+    keys(&mut tui, &[KeyCode::Enter]).await;
+    let screen = shows(&mut tui, "that does not look like an authorization code (paste it again, or Esc to give up)").await;
+    assert!(screen.contains("> ▏"), "the line is empty again:\n{screen}");
+    keys(&mut tui, &typed("a-code#from-another-sign-in")).await;
+    keys(&mut tui, &[KeyCode::Enter]).await;
+    shows(&mut tui, "OAuth state mismatch").await;
+    assert_eq!(Config::load().unwrap().unwrap().pool(DEFAULT_POOL).unwrap().accounts.len(), 1, "nothing was added");
+    keys(&mut tui, &[KeyCode::Esc]).await;
+    assert!(tui.screen_text(W, 30).contains("┌ accounts "));
+
+    // L is the same screen for the account under the cursor, and says whom
+    // to sign in as.
+    keys(&mut tui, &[KeyCode::Up, KeyCode::Char('L')]).await;
+    let screen = shows(&mut tui, "https://claude.ai/oauth/authorize?").await;
+    assert!(screen.contains(" log in again: a@x.com ") && screen.contains("Sign in as a@x.com."), "{screen}");
+    assert!(screen.contains("Whichever account the browser signs in as is the one whose login is saved"), "{screen}");
+    keys(&mut tui, &[KeyCode::Esc]).await;
+    assert!(tui.screen_text(W, 30).contains("┌ accounts "));
 
     // ── settings ──
     keys(&mut tui, &[KeyCode::Char('g')]).await;
