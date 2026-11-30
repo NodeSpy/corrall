@@ -288,9 +288,10 @@ async fn spawn_proxy(mut cfg: Config) -> Proxy {
     test_env();
     cfg.proxy.api_key = KEY.into();
     cfg.ensure_account_ids();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Bound once and kept: a port found free, let go and bound again later
+    // can be another test's by then.
+    let listener = bind_listener("127.0.0.1:0".parse().unwrap()).await.expect("bind test listener");
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
     cfg.proxy.port = port;
     // These tests drive one pool; `Pools` hands back the default fleet for any
     // request that arrives without a /pool/<name> prefix.
@@ -311,9 +312,7 @@ async fn spawn_proxy(mut cfg: Config) -> Proxy {
         history: Default::default(),
     }));
     let (_stx, srx) = tokio::sync::watch::channel(false);
-    let bind: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let c2 = ctx.clone();
-    let listener = bind_listener(bind).await.expect("bind test listener");
     tokio::spawn(async move {
         let _ = serve(c2, listener, srx).await;
     });
@@ -1440,6 +1439,202 @@ async fn activity_feed_replays_recent_history_to_a_late_listener() {
     assert!(matches!(seen.last(), Some(Activity::Log(l)) if l == "after"));
     assert_eq!(seen.iter().filter(|a| matches!(a, Activity::Log(l) if l == "after")).count(), 1);
     assert!(!past.iter().any(|(_, e)| matches!(e, Activity::Log(l) if l == "after")));
+}
+
+/// A listener whose connection dropped comes back naming the last event it
+/// saw (`Last-Event-ID`) and is sent what happened since, not the whole
+/// history again.
+#[tokio::test]
+async fn activity_feed_resumes_after_the_last_event_a_listener_saw() {
+    use corrall::attach::SseParser;
+    use corrall::proxy::server::Activity;
+    use futures_util::StreamExt;
+    let mock = spawn_mock().await;
+    let p = spawn_proxy(cfg_with(vec![account("a", "tok-a", 0, &mock.url())])).await;
+    let say = |line: &str| {
+        let _ = p.ctx.activity.send(Activity::Log(line.into()));
+    };
+    // Follow a feed until `last` goes by; what was seen, in a few words
+    // (`past:` for a replayed event), and the id the feed had reached.
+    let follow = |from: Option<String>, last: &'static str| {
+        let mut req = http().get(p.url("/corrall/activity")).header("x-api-key", KEY);
+        if let Some(id) = from {
+            req = req.header("last-event-id", id);
+        }
+        async move {
+            let mut stream = req.send().await.unwrap().bytes_stream();
+            let mut parser = SseParser::default();
+            let mut seen: Vec<String> = Vec::new();
+            while !seen.last().is_some_and(|l| l.ends_with(last)) {
+                let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.expect("feed kept flowing").unwrap().unwrap();
+                seen.extend(parser.feed(&chunk).iter().map(|ev| match Activity::from_json(ev).expect("an activity event") {
+                    Activity::Log(line) => line,
+                    Activity::Past { event, .. } => match *event {
+                        Activity::Log(line) => format!("past:{line}"),
+                        other => format!("{other:?}"),
+                    },
+                    other => format!("{other:?}"),
+                }));
+            }
+            (seen, parser.last_id().expect("the feed gives its events ids").to_string())
+        }
+    };
+    let settle = || tokio::time::sleep(Duration::from_millis(150));
+
+    // An answer means the server is up and keeping what happens.
+    assert_eq!(http().get(p.url("/corrall/health")).header("x-api-key", KEY).send().await.unwrap().status(), 200);
+    say("one");
+    say("two");
+    settle().await;
+    let (seen, at_two) = follow(None, "two").await;
+    assert_eq!(seen, ["past:one", "past:two"]);
+
+    // The listener is gone while these happen.
+    say("three");
+    say("four");
+    settle().await;
+    let (seen, at_four) = follow(Some(at_two), "four").await;
+    assert_eq!(seen, ["past:three", "past:four"], "only what it missed");
+    assert_ne!(at_four, "");
+
+    // Having missed nothing, it is sent nothing old: only where the feed
+    // stands, and then what comes next.
+    let feed = http().get(p.url("/corrall/activity")).header("x-api-key", KEY).header("last-event-id", &at_four).send().await.unwrap();
+    assert_eq!(feed.headers().get("x-corrall-feed").unwrap(), "resumable", "said before the first event");
+    let mut stream = feed.bytes_stream();
+    let mut parser = SseParser::default();
+    let opening = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.expect("greeting").unwrap().unwrap();
+    assert!(parser.feed(&opening).is_empty());
+    assert_eq!(parser.last_id(), Some(at_four.as_str()));
+    say("five");
+    let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.expect("feed kept flowing").unwrap().unwrap();
+    let events = parser.feed(&chunk);
+    assert!(matches!(Activity::from_json(&events[0]), Some(Activity::Log(line)) if line == "five"), "{events:?}");
+    assert_ne!(parser.last_id(), Some(at_four.as_str()), "a live event moves the position on");
+}
+
+/// A listener that falls further behind than the server holds for it (a
+/// laptop asleep on a connection that stays up) is not sent what is left with
+/// a hole in it. Its stream ends, and coming back with the last event it got
+/// it is replayed the rest from the history.
+#[tokio::test]
+async fn activity_feed_ends_a_lagged_stream_so_the_listener_resumes_without_a_hole() {
+    use corrall::attach::SseParser;
+    use corrall::proxy::server::Activity;
+    use futures_util::StreamExt;
+    let mock = spawn_mock().await;
+    let p = spawn_proxy(cfg_with(vec![account("a", "tok-a", 0, &mock.url())])).await;
+    let feed = http().get(p.url("/corrall/activity")).header("x-api-key", KEY).send().await.unwrap();
+    let mut stream = feed.bytes_stream();
+    let mut parser = SseParser::default();
+    let opening = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.expect("greeting").unwrap().unwrap();
+    assert!(parser.feed(&opening).is_empty());
+
+    // More happens than the feed's channel holds, with the listener away.
+    let events = 700;
+    (1..=events).for_each(|n| p.ctx.history.record(Activity::Log(format!("event {n}"))));
+    let mut got = 0;
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.expect("the stream ends rather than stall") {
+        got += parser.feed(&chunk.unwrap()).len();
+    }
+    assert!(got < events, "it cannot have been sent all of them: {got}");
+
+    let resumed = http().get(p.url("/corrall/activity")).header("x-api-key", KEY).header("last-event-id", parser.last_id().unwrap()).send().await.unwrap();
+    let mut stream = resumed.bytes_stream();
+    let mut parser = SseParser::default();
+    let mut lines = Vec::new();
+    while lines.len() < events - got {
+        let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.expect("feed kept flowing").unwrap().unwrap();
+        lines.extend(parser.feed(&chunk).iter().map(|ev| match Activity::from_json(ev) {
+            Some(Activity::Past { event, .. }) => match *event {
+                Activity::Log(line) => line,
+                other => format!("{other:?}"),
+            },
+            other => format!("not from the history: {other:?}"),
+        }));
+    }
+    let expected: Vec<String> = (got + 1..=events).map(|n| format!("event {n}")).collect();
+    assert_eq!(lines, expected);
+}
+
+/// A TCP relay in front of `to` whose connections can all be cut at once, as
+/// the network between a dashboard and its server can.
+struct Relay {
+    port: u16,
+    connections: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl Relay {
+    async fn spawn(to: u16) -> Relay {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(Mutex::new(Vec::new()));
+        let held = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                held.lock().unwrap().push(tokio::spawn(async move {
+                    if let Ok(mut far) = tokio::net::TcpStream::connect(("127.0.0.1", to)).await {
+                        let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+                    }
+                }));
+            }
+        });
+        Relay { port, connections }
+    }
+
+    fn cut(&self) {
+        self.connections.lock().unwrap().drain(..).for_each(|c| c.abort());
+    }
+}
+
+/// `corrall attach` across a connection that drops, as a laptop's does every
+/// time it sleeps. What happened while the feed was down is shown when it is
+/// back, once, as something missed; the drop itself is not news.
+#[tokio::test]
+async fn attached_dashboard_is_sent_what_its_feed_missed_while_down() {
+    use corrall::proxy::server::Activity;
+    let mock = spawn_mock().await;
+    let p = spawn_proxy(cfg_with(vec![account("a", "tok-a", 0, &mock.url())])).await;
+    let relay = Relay::spawn(p.port).await;
+    let remote = corrall::attach::Remote::new(&format!("http://127.0.0.1:{}", relay.port), KEY).unwrap();
+    let mut rx = remote.subscribe();
+    remote.start();
+    let say = |line: &str| {
+        let _ = p.ctx.activity.send(Activity::Log(line.into()));
+    };
+    let settle = || tokio::time::sleep(Duration::from_millis(150));
+    async fn next(rx: &mut tokio::sync::broadcast::Receiver<Activity>) -> Activity {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("the feed kept flowing").unwrap()
+    }
+
+    // An answer means the server is up and keeping what happens. Whether
+    // the dashboard's feed is up yet or not, it is shown the first line.
+    assert_eq!(http().get(p.url("/corrall/health")).header("x-api-key", KEY).send().await.unwrap().status(), 200);
+    say("one");
+    let first = match next(&mut rx).await {
+        Activity::Past { event, .. } => *event,
+        live => live,
+    };
+    assert!(matches!(first, Activity::Log(ref line) if line == "one"), "{first:?}");
+
+    relay.cut();
+    settle().await;
+    let before = chrono::Utc::now().timestamp_millis();
+    say("two");
+    settle().await;
+    say("three");
+    match next(&mut rx).await {
+        Activity::Missed { at, event } => {
+            assert!(matches!(*event, Activity::Log(ref line) if line == "two"), "{event:?}");
+            assert!(at >= before && at <= chrono::Utc::now().timestamp_millis(), "at the time it happened");
+        }
+        other => panic!("expected what was missed, got {other:?}"),
+    }
+    assert!(matches!(next(&mut rx).await, Activity::Missed { event, .. } if matches!(*event, Activity::Log(ref line) if line == "three")));
+
+    // Back on a live feed, with nothing said about the drop.
+    say("four");
+    assert!(matches!(next(&mut rx).await, Activity::Log(line) if line == "four"));
 }
 
 /// Bare `corrall` shows the dashboard of a server that is already there
