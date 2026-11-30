@@ -169,12 +169,21 @@ fn identity_block() -> Value {
     serde_json::json!({ "type": "text", "text": CLAUDE_CODE_IDENTITY })
 }
 
+/// Claude Code (and the Agent SDK) lead `system` with a block like this. It
+/// carries per-request ids (`cc_prev_req`, `cc_prompt_id`), and Anthropic
+/// only lifts it out of the cached prompt while it is the first block.
+const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
+
 /// Put [`CLAUDE_CODE_IDENTITY`] at the head of `system` unless some system
 /// text already starts with it. Any block is checked, not only the first:
 /// Claude Code may lead with a billing-header block. A string `system`
 /// becomes `[identity, original]`; a missing one becomes `[identity]`. The
 /// added block carries no `cache_control`, so it takes no cache breakpoint,
 /// and being constant it leaves the cached prefix stable across turns.
+///
+/// A leading billing-header block stays first and the identity goes right
+/// after it. Pushed down to second place, the header (different on every
+/// request) becomes ordinary prompt text and every turn misses the cache.
 pub fn ensure_claude_code_identity(m: &mut Obj) -> bool {
     let has = |t: &str| t.trim_start().starts_with(IDENTITY_PREFIX);
     let new = match m.get("system") {
@@ -186,9 +195,10 @@ pub fn ensure_claude_code_identity(m: &mut Obj) -> bool {
             if blocks.iter().any(|b| b.get("text").and_then(Value::as_str).is_some_and(has)) {
                 return false;
             }
-            let mut v = Vec::with_capacity(blocks.len() + 1);
-            v.push(identity_block());
-            v.extend(blocks.iter().cloned());
+            let is_billing = |b: &Value| b.get("text").and_then(Value::as_str).is_some_and(|t| t.trim_start().starts_with(BILLING_HEADER_PREFIX));
+            let at = usize::from(blocks.first().is_some_and(is_billing));
+            let mut v = blocks.clone();
+            v.insert(at, identity_block());
             Value::Array(v)
         }
         Some(_) => return false, // not a shape we understand; let upstream judge it
@@ -317,6 +327,23 @@ mod tests {
         let s = system(&m);
         assert_eq!(s[0], serde_json::json!({ "type": "text", "text": CLAUDE_CODE_IDENTITY }));
         assert_eq!(s[1], serde_json::json!({ "type": "text", "text": "Be brief.", "cache_control": { "type": "ephemeral" } }));
+    }
+
+    #[test]
+    fn identity_goes_after_a_leading_billing_header() {
+        // An Agent SDK session: billing header first, no Claude Code line.
+        let header = "x-anthropic-billing-header: cc_version=2.1.333; cc_prev_req=req_1; cc_prompt_id=abc;";
+        let sdk = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+        let mut m = obj(&format!(
+            r#"{{"system":[{{"type":"text","text":"{header}"}},{{"type":"text","text":"{sdk}"}},{{"type":"text","text":"Big.","cache_control":{{"type":"ephemeral"}}}}]}}"#
+        ));
+        assert!(ensure_claude_code_identity(&mut m));
+        let s = system(&m);
+        assert_eq!(s.as_array().unwrap().len(), 4);
+        assert_eq!(s[0]["text"], header, "the billing header must stay first or caching breaks");
+        assert_eq!(s[1], serde_json::json!({ "type": "text", "text": CLAUDE_CODE_IDENTITY }));
+        assert_eq!(s[2]["text"], sdk);
+        assert_eq!(s[3]["cache_control"]["type"], "ephemeral");
     }
 
     #[test]
