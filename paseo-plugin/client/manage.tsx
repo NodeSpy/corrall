@@ -6,7 +6,7 @@
 // its switch threshold, whether sessions are distributed, and per-account
 // priority. So the pool forms edit the threshold + distribute directly.
 
-import { type ReactNode, useCallback, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -114,13 +114,24 @@ export function AddAccountModal({
   const [submitting, setSubmitting] = useState(false);
 
   const reset = useCallback(() => {
-    setName(presetName ?? "");
+    setName("");
     setFlowId(null);
     setUrl(null);
     setCode("");
     setStarting(false);
     setSubmitting(false);
-  }, [presetName]);
+  }, []);
+
+  // This modal stays mounted between uses, so nothing it held for the last
+  // account may carry over to the next one: the name field starts from this
+  // opening's preset, not from whatever the previous opening left behind.
+  useEffect(() => {
+    if (open) setName(presetName ?? "");
+  }, [open, presetName]);
+
+  // A re-login is for the account whose row was pressed and has no name field
+  // to edit, so it never reads the field's state.
+  const asked = relogin ? presetName : name.trim() || undefined;
 
   const close = useCallback(() => {
     if (flowId) void callCancel({ flowId });
@@ -131,7 +142,7 @@ export function AddAccountModal({
   const getLink = useCallback(async () => {
     setStarting(true);
     try {
-      const r = await callStart({ pool, name: name.trim() || undefined });
+      const r = await callStart({ pool, name: asked });
       if (r.ok && r.flowId && r.authorizeUrl) {
         setFlowId(r.flowId);
         setUrl(r.authorizeUrl);
@@ -143,7 +154,7 @@ export function AddAccountModal({
     } finally {
       setStarting(false);
     }
-  }, [callStart, pool, name, toast]);
+  }, [callStart, pool, asked, toast]);
 
   const submit = useCallback(async () => {
     if (!flowId || !code.trim()) return;
@@ -151,10 +162,16 @@ export function AddAccountModal({
     try {
       const r = await callSubmit({ flowId, code: code.trim() });
       if (r.ok) {
-        toast.show(
-          r.created === false ? `Updated ${r.name ?? "account"}` : `Added ${r.name ?? "account"} to ${pool}`,
-          { variant: "success" },
-        );
+        // The browser decides who signs in. Corrall saves the login to the
+        // account it belongs to, so say so when that is not the one meant.
+        if (relogin && presetName && r.name && r.name !== presetName) {
+          toast.error(`That signed in as ${r.name}, not ${presetName}. ${presetName}'s login is unchanged.`);
+        } else {
+          toast.show(
+            r.created === false ? `Updated ${r.name ?? "account"}` : `Added ${r.name ?? "account"} to ${pool}`,
+            { variant: "success" },
+          );
+        }
         reset();
         onDone();
         onClose();
@@ -166,7 +183,7 @@ export function AddAccountModal({
     } finally {
       setSubmitting(false);
     }
-  }, [flowId, code, callSubmit, pool, toast, reset, onDone, onClose]);
+  }, [flowId, code, callSubmit, pool, relogin, presetName, toast, reset, onDone, onClose]);
 
   const title = relogin ? `Re-login ${presetName ?? "account"}` : `Add account to ${pool}`;
 
