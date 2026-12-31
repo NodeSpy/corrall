@@ -654,6 +654,7 @@ pub(crate) fn entry_at<'a>(
 }
 
 /// Add or refresh an OAuth account in `pool`; true when it already existed.
+#[cfg(test)]
 pub(crate) fn upsert_oauth(cfg: &mut Config, pool: &str, name: &str, tokens: &oauth::Tokens, profile: Option<&oauth::Profile>) -> bool {
     upsert_oauth_at(cfg, pool, name, tokens, profile).1
 }
@@ -661,30 +662,68 @@ pub(crate) fn upsert_oauth(cfg: &mut Config, pool: &str, name: &str, tokens: &oa
 /// Where an OAuth login already lives, if corrall has it. Identify by uuid
 /// when the profile gave us one, and only fall back to the display name — an
 /// account first added with `--name` (no profile) has no uuid to match on yet.
+/// The name never finds an account known to be someone else: a login meant
+/// for one account and signed in as another must not replace the first one's
+/// credentials and identity with the second's.
 pub(crate) fn locate_oauth(cfg: &Config, name: &str, profile: Option<&oauth::Profile>) -> Option<(String, usize)> {
-    profile
-        .and_then(|p| p.account_uuid.as_deref())
+    let signed_in = profile.and_then(|p| p.account_uuid.as_deref());
+    signed_in
         .and_then(|au| {
             let ou = profile.and_then(|p| p.org_uuid.as_deref());
             locate_by(cfg, |a| a.account_uuid.as_deref() == Some(au) && (ou.is_none() || a.org_uuid.as_deref() == ou))
         })
-        .or_else(|| locate_by(cfg, |a| a.name == name))
+        .or_else(|| locate_by(cfg, |a| a.name == name && (signed_in.is_none() || a.account_uuid.is_none() || a.account_uuid.as_deref() == signed_in)))
 }
 
-/// [`upsert_oauth`] that also returns the index the account now has in
-/// `pool`. Callers that need the entry afterwards must use the index: a fuzzy
-/// re-lookup by name can land on a sibling sharing the e-mail (the same user
-/// in another org, say) and edit that one instead.
+/// The name a login saved to the account at `found` (a new one if `None`)
+/// gets: `wanted`, unless another account already answers to it. Names are
+/// how `switch`, routes and the logs tell accounts apart, and the caller's
+/// idea of the name can be wrong — a re-login of one account that the browser
+/// signed in as another carries the first one's name. An account that is
+/// already here then keeps the name it has; a new one is named after its
+/// profile, numbered if even that is taken.
+fn free_name(cfg: &Config, wanted: &str, found: Option<&(String, usize)>, profile: Option<&oauth::Profile>) -> String {
+    let current = found.and_then(|(p, i)| cfg.pool(p).map(|pc| pc.accounts[*i].name.as_str()));
+    let taken = |n: &str| {
+        cfg.pool_names().into_iter().any(|p| {
+            let accounts = cfg.pool(&p).map_or(&[][..], |pc| &pc.accounts[..]);
+            accounts.iter().enumerate().any(|(i, a)| a.name == n && found != Some(&(p.clone(), i)))
+        })
+    };
+    if !taken(wanted) {
+        return wanted.to_string();
+    }
+    if let Some(current) = current {
+        return current.to_string();
+    }
+    let own = profile.map(|p| display_name(p, cfg)).unwrap_or_else(|| wanted.to_string());
+    (1..).map(|n| if n == 1 { own.clone() } else { format!("{own} ({n})") }).find(|n| !taken(n)).expect("an unbounded range of names")
+}
+
+/// What to tell the user when a login was saved under another name than the
+/// one asked for.
+pub(crate) fn renamed_note(wanted: &str, saved: &str) -> Option<String> {
+    (wanted != saved).then(|| format!("\"{wanted}\" is another account's name, so this login was saved as \"{saved}\""))
+}
+
+/// Add or refresh an OAuth account in `pool`, returning the index it now has
+/// there and whether it already existed. The account's name is `name` unless
+/// another account holds that ([`free_name`]), so callers that report the
+/// name must read it from the entry, and callers that need the entry
+/// afterwards must use the index: a fuzzy re-lookup by name can land on a
+/// sibling sharing the e-mail (the same user in another org, say) and edit
+/// that one instead.
 pub(crate) fn upsert_oauth_at(cfg: &mut Config, pool: &str, name: &str, tokens: &oauth::Tokens, profile: Option<&oauth::Profile>) -> (usize, bool) {
     let found = locate_oauth(cfg, name, profile);
+    let name = free_name(cfg, name, found.as_ref(), profile);
     // `entry_at` edits in place when the account is already in `pool` and
     // appends otherwise (moved in from another pool, or brand new).
     let idx = match &found {
         Some((from, i)) if from == pool => *i,
         _ => cfg.pool(pool).map_or(0, |p| p.accounts.len()),
     };
-    let (entry, updated) = entry_at(cfg, pool, found, || AccountConfig { name: name.to_string(), kind: AccountType::Oauth, ..Default::default() });
-    entry.name = name.to_string();
+    let (entry, updated) = entry_at(cfg, pool, found, || AccountConfig { name: name.clone(), kind: AccountType::Oauth, ..Default::default() });
+    entry.name = name;
     entry.kind = AccountType::Oauth;
     entry.import_from = None;
     entry.access_token = Some(tokens.access_token.clone());
@@ -819,14 +858,17 @@ pub async fn save_login(tokens: &oauth::Tokens, name: Option<&str>, pool: Option
     };
     let cfg = Config::load_or_create()?;
     let name = name.map(str::to_string).unwrap_or_else(|| display_name(profile.as_ref().unwrap(), &cfg));
-    let mut landed = String::new();
+    let (mut landed, mut saved) = (String::new(), String::new());
     let cfg = Config::update(|c| {
         let found = locate_oauth(c, &name, profile.as_ref());
         let pool = target_pool(c, pool, found.as_ref())?;
-        upsert_oauth(c, &pool, &name, tokens, profile.as_ref());
+        let (i, _) = upsert_oauth_at(c, &pool, &name, tokens, profile.as_ref());
+        saved = c.pool(&pool).expect("upsert_oauth wrote into this pool").accounts[i].name.clone();
         landed = pool;
         Ok(())
     })?;
+    lines.extend(renamed_note(&name, &saved));
+    let name = saved;
     lines.push(match &profile {
         Some(p) => format!(
             "Logged in as {} ({}){}{}",
@@ -945,14 +987,17 @@ pub async fn import_login(from: &str, link: bool, name: Option<&str>, pool: Opti
         expires_at: creds.expires_at.unwrap_or(0),
         refresh_expires_at: creds.refresh_token_expires_at,
     };
-    let mut landed = String::new();
+    let (mut landed, mut saved) = (String::new(), String::new());
     let cfg = Config::update(|c| {
         let found = locate_oauth(c, &name, profile.as_ref());
         let pool = target_pool(c, pool, found.as_ref())?;
         landed = pool.clone();
-        apply_import(c, &pool, &name, &tokens, profile.as_ref(), link.then_some(from), creds.subscription_type.as_deref());
+        let i = apply_import(c, &pool, &name, &tokens, profile.as_ref(), link.then_some(from), creds.subscription_type.as_deref());
+        saved = c.pool(&pool).expect("upsert_oauth wrote into this pool").accounts[i].name.clone();
         Ok(())
     })?;
+    lines.extend(renamed_note(&name, &saved));
+    let name = saved;
     lines.push(format!("Imported \"{name}\"{}", landed_note(&cfg, &landed)));
     lines.push(import_note(link, from, "Claude Code"));
     Ok((cfg, lines))
@@ -2473,6 +2518,56 @@ mod tests {
         let bob = oauth::Profile { account_uuid: Some("u2".into()), email: Some("bob@example.com".into()), ..Default::default() };
         assert_eq!(upsert_oauth_at(&mut cfg, &pool, "bob@example.com", &tokens("bob"), Some(&bob)), (1, false));
         assert_eq!(cfg.pools[&pool].accounts.len(), 2);
+    }
+
+    /// A re-login is asked for by the name of the account it is meant for,
+    /// and the browser decides who actually signs in. When that is another
+    /// account, the login is saved to the account it belongs to, under the
+    /// name that account already has: it must not take the name of the one
+    /// that was meant (two accounts answering to one name), nor replace that
+    /// one's credentials.
+    #[test]
+    fn a_login_signed_in_as_another_account_does_not_take_the_name_it_was_asked_for() {
+        let tokens = |t: &str| oauth::Tokens { access_token: t.into(), refresh_token: None, expires_at: 1, refresh_expires_at: None };
+        let who = |uuid: &str, email: &str| oauth::Profile { account_uuid: Some(uuid.into()), email: Some(email.into()), ..Default::default() };
+        let (alice, bob, carol) = (who("u1", "alice@example.com"), who("u2", "bob@example.com"), who("u3", "carol@example.com"));
+        let mut cfg = Config::default();
+        let pool = cfg.default_pool.clone();
+        upsert_oauth(&mut cfg, &pool, "alice@example.com", &tokens("alice"), Some(&alice));
+        upsert_oauth(&mut cfg, &pool, "bob@example.com", &tokens("bob"), Some(&bob));
+        let names = |cfg: &Config| cfg.pools[&pool].accounts.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+
+        // Meant for alice, signed in as bob, whom corrall already has.
+        assert_eq!(upsert_oauth_at(&mut cfg, &pool, "alice@example.com", &tokens("bob-2"), Some(&bob)), (1, true));
+        assert_eq!(names(&cfg), ["alice@example.com", "bob@example.com"]);
+        assert_eq!(cfg.pools[&pool].accounts[0].access_token.as_deref(), Some("alice"));
+        assert_eq!(cfg.pools[&pool].accounts[1].access_token.as_deref(), Some("bob-2"));
+
+        // Meant for alice, signed in as carol, who is new: she is added under
+        // her own name and alice's entry stays alice's.
+        assert_eq!(upsert_oauth_at(&mut cfg, &pool, "alice@example.com", &tokens("carol"), Some(&carol)), (2, false));
+        assert_eq!(names(&cfg), ["alice@example.com", "bob@example.com", "carol@example.com"]);
+        let a = &cfg.pools[&pool].accounts[0];
+        assert_eq!((a.account_uuid.as_deref(), a.access_token.as_deref()), (Some("u1"), Some("alice")));
+
+        // A name nobody else holds is still taken up, which is how an account
+        // saved under the wrong name gets its own back at its next login...
+        cfg.pools.get_mut(&pool).unwrap().accounts[2].name = "work".into();
+        assert_eq!(upsert_oauth_at(&mut cfg, &pool, "carol@example.com", &tokens("carol-2"), Some(&carol)), (2, true));
+        assert_eq!(names(&cfg)[2], "carol@example.com");
+        // ...and a name of the user's own choosing survives a re-login by it.
+        cfg.pools.get_mut(&pool).unwrap().accounts[2].name = "work".into();
+        assert_eq!(upsert_oauth_at(&mut cfg, &pool, "work", &tokens("carol-3"), Some(&carol)), (2, true));
+        assert_eq!(names(&cfg)[2], "work");
+
+        // A new account whose own name is someone else's label is numbered
+        // rather than left sharing it.
+        cfg.pools.get_mut(&pool).unwrap().accounts[1].name = "dave@example.com".into();
+        let dave = who("u4", "dave@example.com");
+        assert_eq!(upsert_oauth_at(&mut cfg, &pool, "alice@example.com", &tokens("dave"), Some(&dave)), (3, false));
+        assert_eq!(names(&cfg), ["alice@example.com", "dave@example.com", "work", "dave@example.com (2)"]);
+        assert!(renamed_note("alice@example.com", "dave@example.com (2)").is_some());
+        assert_eq!(renamed_note("work", "work"), None);
     }
 
     /// A re-login without `--pool` refreshes the account in the pool it

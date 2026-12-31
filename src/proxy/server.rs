@@ -1208,9 +1208,11 @@ async fn login_submit(ctx: &Ctx, v: &Value) -> Response<BoxBody> {
         };
         let found = crate::cli::locate_oauth(c, &name, profile.as_ref());
         let pool = crate::cli::target_pool(c, pending.pool.as_deref(), found.as_ref())?;
-        let updated = crate::cli::upsert_oauth(c, &pool, &name, &tokens, profile.as_ref());
+        // The name saved can differ from the one asked for: a re-login of
+        // one account that signed in as another must not relabel the other.
+        let (i, updated) = crate::cli::upsert_oauth_at(c, &pool, &name, &tokens, profile.as_ref());
         created = !updated;
-        account_name = name;
+        account_name = c.pool(&pool).expect("upsert_oauth wrote into this pool").accounts[i].name.clone();
         Ok(())
     }) {
         Ok(cfg) => {
