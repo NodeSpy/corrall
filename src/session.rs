@@ -72,7 +72,7 @@ impl TokenTotals {
     /// any were counted.
     pub fn cache_hit(&self) -> Option<f64> {
         let prompt = self.cache_read + self.cache_creation + self.input;
-        (prompt > 0).then(|| self.cache_read as f64 / prompt as f64)
+        (prompt > 0).then_some(self.cache_read as f64 / prompt as f64)
     }
 }
 
